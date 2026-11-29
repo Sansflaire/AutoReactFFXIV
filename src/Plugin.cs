@@ -1129,6 +1129,13 @@ public sealed partial class Plugin : IDalamudPlugin
                     ImGui.EndTabItem();
                 }
 
+                if (ImGui.BeginTabItem("Who"))
+                {
+                    if (isBanned) ImGui.TextUnformatted("Sorry pal... Not today!");
+                    else DrawWhoTab();
+                    ImGui.EndTabItem();
+                }
+
                 if (ImGui.BeginTabItem("Star"))
                 {
                     if (isBanned) ImGui.TextUnformatted("Sorry pal... Not today!");
@@ -1981,6 +1988,104 @@ public sealed partial class Plugin : IDalamudPlugin
             drawList.AddText(font, fontSize, textPos + new Vector2(dx, dy) * 1.5f, outlineColor, name);
         }
         drawList.AddText(font, fontSize, textPos, textColor, name);
+    }
+
+    // Character.Battalion (FFXIVClientStructs Character +0x1D1) — the PvP team byte.
+    private static unsafe byte GetBattalion(IPlayerCharacter pc)
+    {
+        var chara = (FFXIVClientStructs.FFXIV.Client.Game.Character.Character*)pc.Address;
+        return chara->Battalion;
+    }
+
+    // Every player in the current Frontline, grouped and coloured by team, with an
+    // add-to-Victims button per row. Allies are the non-hostile players; enemies are
+    // split into their two teams by Battalion.
+    private void DrawWhoTab()
+    {
+        if (!frontlineTerritoryTypeIds.Contains(ClientState.TerritoryType))
+        {
+            ImGui.TextColored(new Vector4(0.5f, 0.5f, 0.5f, 1.0f), "Only available inside Frontline maps.");
+            return;
+        }
+
+        var localPlayer = ObjectTable.LocalPlayer;
+        if (localPlayer == null) return;
+
+        var players = new List<(IPlayerCharacter Pc, bool Hostile, byte Battalion)>();
+        foreach (var obj in ObjectTable)
+        {
+            if (obj is not IPlayerCharacter pc) continue;
+            players.Add((pc, IsHostileCharacter(pc), GetBattalion(pc)));
+        }
+
+        var enemyBattalions = players.Where(p => p.Hostile).Select(p => p.Battalion).Distinct().OrderBy(b => b).ToList();
+
+        var allyColor = new Vector4(0.35f, 0.75f, 1.0f, 1.0f);
+        var enemyColors = new[]
+        {
+            new Vector4(1.0f, 0.35f, 0.35f, 1.0f),
+            new Vector4(1.0f, 0.75f, 0.2f, 1.0f),
+            new Vector4(0.8f, 0.45f, 1.0f, 1.0f),
+        };
+
+        ImGui.TextColored(new Vector4(0.8f, 0.8f, 0.2f, 1.0f), $"Players in this Frontline: {players.Count}");
+        ImGui.TextColored(new Vector4(0.6f, 0.6f, 0.6f, 1.0f), "Only players loaded near you are listed.");
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        DrawWhoGroup("Your team", allyColor,
+            players.Where(p => !p.Hostile).Select(p => p.Pc), localPlayer.GameObjectId);
+
+        for (int i = 0; i < enemyBattalions.Count; i++)
+        {
+            var b = enemyBattalions[i];
+            DrawWhoGroup($"Enemy team {i + 1}", enemyColors[Math.Min(i, enemyColors.Length - 1)],
+                players.Where(p => p.Hostile && p.Battalion == b).Select(p => p.Pc), localPlayer.GameObjectId,
+                $"battalion {b}");
+        }
+    }
+
+    private void DrawWhoGroup(string title, Vector4 color, IEnumerable<IPlayerCharacter> members, ulong localId, string? note = null)
+    {
+        var list = members.OrderBy(m => m.Name.TextValue).ToList();
+        var header = note == null ? $"{title} ({list.Count})" : $"{title} ({list.Count}) — {note}";
+        ImGui.PushStyleColor(ImGuiCol.Text, color);
+        bool open = ImGui.CollapsingHeader($"{header}##who{title}", ImGuiTreeNodeFlags.DefaultOpen);
+        ImGui.PopStyleColor();
+        if (!open) return;
+
+        ImGui.Indent();
+        foreach (var pc in list)
+        {
+            var name  = pc.Name.TextValue;
+            var world = pc.HomeWorld.Value.Name.ToString();
+            var job   = pc.ClassJob.Value.Abbreviation.ToString();
+            bool isSelf   = pc.GameObjectId == localId;
+            bool isVictim = config.Victims.Exists(v => v.Name == name);
+
+            if (isSelf)
+            {
+                ImGui.TextColored(new Vector4(0.6f, 0.6f, 0.6f, 1.0f), "(you)");
+            }
+            else if (isVictim)
+            {
+                ImGui.TextColored(new Vector4(0.5f, 0.5f, 0.5f, 1.0f), "Victim ✓");
+            }
+            else if (ImGui.SmallButton($"+ Victim##whoAdd{pc.GameObjectId}"))
+            {
+                AddVictim(name);
+                Log.Info($"VICTIM: added '{name}' from Who tab");
+            }
+
+            ImGui.SameLine(90);
+            ImGui.TextColored(new Vector4(0.6f, 0.6f, 0.6f, 1.0f), job);
+            ImGui.SameLine(130);
+            ImGui.TextColored(color, name);
+            ImGui.SameLine();
+            ImGui.TextColored(new Vector4(0.5f, 0.5f, 0.5f, 1.0f), $"@ {world}");
+        }
+        ImGui.Unindent();
+        ImGui.Spacing();
     }
 
     // Yellow star above every player on the Star list (name + home world match).
