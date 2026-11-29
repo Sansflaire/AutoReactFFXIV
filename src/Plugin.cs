@@ -562,6 +562,7 @@ public sealed partial class Plugin : IDalamudPlugin
             Log.Info($"Zone change: committing {seenThisGame.Count} player game entries, clearing session.");
         seenThisGame.Clear();
         lastSeenHp.Clear();
+        whoRoster.Clear();
         spitedRecently.Clear();
 
         currentlyInPvpInstance = pvpTerritoryTypeIds.Contains(newTerritoryTypeId);
@@ -1075,6 +1076,8 @@ public sealed partial class Plugin : IDalamudPlugin
             DrawTargetNameOverlay();
         if (inFrontline && config.StarList.Count > 0)
             DrawStarListOverlay();
+        if (inFrontline)
+            UpdateWhoRoster();
 
         DrawLocalDevOverlay();
 
@@ -1997,9 +2000,53 @@ public sealed partial class Plugin : IDalamudPlugin
         return chara->Battalion;
     }
 
-    // Every player in the current Frontline, grouped and coloured by team, with an
-    // add-to-Victims button per row. Allies are the non-hostile players; enemies are
-    // split into their two teams by Battalion.
+    // Every player seen during the current Frontline match, grouped and coloured by
+    // team, with an add-to-Victims button per row. The roster is filled continuously
+    // by UpdateWhoRoster and cleared on zone change, so players who were only loaded
+    // briefly stay listed for the rest of the match.
+    private sealed class WhoEntry
+    {
+        public string   Name      = string.Empty;
+        public string   World     = string.Empty;
+        public string   Job       = string.Empty;
+        public bool     Hostile;
+        public byte     Battalion;
+        public DateTime LastSeen;
+    }
+
+    // 3 teams x 24 in Frontline = 72; the cap leaves headroom and bounds memory.
+    private const int WhoRosterCap = 120;
+    private const int WhoRosterScanMs = 500;
+    private readonly Dictionary<string, WhoEntry> whoRoster = new Dictionary<string, WhoEntry>();
+    private DateTime lastWhoScan = DateTime.MinValue;
+
+    private void UpdateWhoRoster()
+    {
+        var now = DateTime.Now;
+        if ((now - lastWhoScan).TotalMilliseconds < WhoRosterScanMs) return;
+        lastWhoScan = now;
+
+        foreach (var obj in ObjectTable)
+        {
+            if (obj is not IPlayerCharacter pc) continue;
+            var name  = pc.Name.TextValue;
+            if (string.IsNullOrEmpty(name)) continue;
+            var world = pc.HomeWorld.Value.Name.ToString();
+            var key   = $"{name}@{world}";
+
+            if (!whoRoster.TryGetValue(key, out var entry))
+            {
+                if (whoRoster.Count >= WhoRosterCap) continue;
+                entry = new WhoEntry { Name = name, World = world };
+                whoRoster[key] = entry;
+            }
+            entry.Job       = pc.ClassJob.Value.Abbreviation.ToString();
+            entry.Hostile   = IsHostileCharacter(pc);
+            entry.Battalion = GetBattalion(pc);
+            entry.LastSeen  = now;
+        }
+    }
+
     private void DrawWhoTab()
     {
         if (!frontlineTerritoryTypeIds.Contains(ClientState.TerritoryType))
@@ -2010,15 +2057,12 @@ public sealed partial class Plugin : IDalamudPlugin
 
         var localPlayer = ObjectTable.LocalPlayer;
         if (localPlayer == null) return;
+        var localKey = $"{localPlayer.Name.TextValue}@{localPlayer.HomeWorld.Value.Name}";
 
-        var players = new List<(IPlayerCharacter Pc, bool Hostile, byte Battalion)>();
-        foreach (var obj in ObjectTable)
-        {
-            if (obj is not IPlayerCharacter pc) continue;
-            players.Add((pc, IsHostileCharacter(pc), GetBattalion(pc)));
-        }
-
-        var enemyBattalions = players.Where(p => p.Hostile).Select(p => p.Battalion).Distinct().OrderBy(b => b).ToList();
+        // "Nearby" = refreshed by the most recent scan
+        var nearbyCutoff = lastWhoScan.AddMilliseconds(-50);
+        var entries = whoRoster.Values.ToList();
+        var enemyBattalions = entries.Where(e => e.Hostile).Select(e => e.Battalion).Distinct().OrderBy(b => b).ToList();
 
         var allyColor = new Vector4(0.35f, 0.75f, 1.0f, 1.0f);
         var enemyColors = new[]
@@ -2028,40 +2072,42 @@ public sealed partial class Plugin : IDalamudPlugin
             new Vector4(0.8f, 0.45f, 1.0f, 1.0f),
         };
 
-        ImGui.TextColored(new Vector4(0.8f, 0.8f, 0.2f, 1.0f), $"Players in this Frontline: {players.Count}");
-        ImGui.TextColored(new Vector4(0.6f, 0.6f, 0.6f, 1.0f), "Only players loaded near you are listed.");
+        int nearbyCount = entries.Count(e => e.LastSeen >= nearbyCutoff);
+        ImGui.TextColored(new Vector4(0.8f, 0.8f, 0.2f, 1.0f), $"Players seen this match: {entries.Count}  (nearby now: {nearbyCount})");
+        ImGui.TextColored(new Vector4(0.6f, 0.6f, 0.6f, 1.0f), "Remembered until you leave the map. Dimmed = not loaded near you right now.");
         ImGui.Separator();
         ImGui.Spacing();
 
-        DrawWhoGroup("Your team", allyColor,
-            players.Where(p => !p.Hostile).Select(p => p.Pc), localPlayer.GameObjectId);
+        DrawWhoGroup("Your team", allyColor, entries.Where(e => !e.Hostile), localKey, nearbyCutoff);
 
         for (int i = 0; i < enemyBattalions.Count; i++)
         {
             var b = enemyBattalions[i];
             DrawWhoGroup($"Enemy team {i + 1}", enemyColors[Math.Min(i, enemyColors.Length - 1)],
-                players.Where(p => p.Hostile && p.Battalion == b).Select(p => p.Pc), localPlayer.GameObjectId,
+                entries.Where(e => e.Hostile && e.Battalion == b), localKey, nearbyCutoff,
                 $"battalion {b}");
         }
     }
 
-    private void DrawWhoGroup(string title, Vector4 color, IEnumerable<IPlayerCharacter> members, ulong localId, string? note = null)
+    private void DrawWhoGroup(string title, Vector4 color, IEnumerable<WhoEntry> members, string localKey,
+                              DateTime nearbyCutoff, string? note = null)
     {
-        var list = members.OrderBy(m => m.Name.TextValue).ToList();
-        var header = note == null ? $"{title} ({list.Count})" : $"{title} ({list.Count}) — {note}";
+        var list = members.OrderBy(m => m.Name).ToList();
+        var header = note == null ? $"{title} ({list.Count}/24)" : $"{title} ({list.Count}/24) — {note}";
         ImGui.PushStyleColor(ImGuiCol.Text, color);
         bool open = ImGui.CollapsingHeader($"{header}##who{title}", ImGuiTreeNodeFlags.DefaultOpen);
         ImGui.PopStyleColor();
         if (!open) return;
 
+        var dimColor = new Vector4(color.X * 0.55f, color.Y * 0.55f, color.Z * 0.55f, 1.0f);
+
         ImGui.Indent();
-        foreach (var pc in list)
+        foreach (var e in list)
         {
-            var name  = pc.Name.TextValue;
-            var world = pc.HomeWorld.Value.Name.ToString();
-            var job   = pc.ClassJob.Value.Abbreviation.ToString();
-            bool isSelf   = pc.GameObjectId == localId;
-            bool isVictim = config.Victims.Exists(v => v.Name == name);
+            var key       = $"{e.Name}@{e.World}";
+            bool isSelf   = key == localKey;
+            bool isVictim = config.Victims.Exists(v => v.Name == e.Name);
+            bool nearby   = e.LastSeen >= nearbyCutoff;
 
             if (isSelf)
             {
@@ -2071,18 +2117,18 @@ public sealed partial class Plugin : IDalamudPlugin
             {
                 ImGui.TextColored(new Vector4(0.5f, 0.5f, 0.5f, 1.0f), "Victim ✓");
             }
-            else if (ImGui.SmallButton($"+ Victim##whoAdd{pc.GameObjectId}"))
+            else if (ImGui.SmallButton($"+ Victim##whoAdd{key}"))
             {
-                AddVictim(name);
-                Log.Info($"VICTIM: added '{name}' from Who tab");
+                AddVictim(e.Name);
+                Log.Info($"VICTIM: added '{e.Name}' from Who tab");
             }
 
             ImGui.SameLine(90);
-            ImGui.TextColored(new Vector4(0.6f, 0.6f, 0.6f, 1.0f), job);
+            ImGui.TextColored(new Vector4(0.6f, 0.6f, 0.6f, 1.0f), e.Job);
             ImGui.SameLine(130);
-            ImGui.TextColored(color, name);
+            ImGui.TextColored(nearby ? color : dimColor, e.Name);
             ImGui.SameLine();
-            ImGui.TextColored(new Vector4(0.5f, 0.5f, 0.5f, 1.0f), $"@ {world}");
+            ImGui.TextColored(new Vector4(0.5f, 0.5f, 0.5f, 1.0f), $"@ {e.World}");
         }
         ImGui.Unindent();
         ImGui.Spacing();
