@@ -178,6 +178,9 @@ public sealed partial class Plugin : IDalamudPlugin
     private string starWorldInput = string.Empty;
     private string starError      = string.Empty;
 
+    // Victims tab input state
+    private string victimAddError = string.Empty;
+
     // Per-game tracking (cleared on zone change)
     private HashSet<string> seenThisGame = new HashSet<string>();
 
@@ -2114,6 +2117,22 @@ public sealed partial class Plugin : IDalamudPlugin
             config.Victims.Clear();
             PluginInterface.SavePluginConfig(config);
         }
+        ImGui.SameLine();
+        if (ImGui.SmallButton("Add Target##addVictimTarget"))
+        {
+            if (TargetManager.Target is IPlayerCharacter tpc && tpc.GameObjectId != ObjectTable.LocalPlayer?.GameObjectId)
+            {
+                AddVictim(tpc.Name.TextValue);
+                victimAddError = string.Empty;
+                Log.Info($"VICTIM: manually added '{tpc.Name.TextValue}'");
+            }
+            else
+            {
+                victimAddError = "Target another player first.";
+            }
+        }
+        if (!string.IsNullOrEmpty(victimAddError))
+            ImGui.TextColored(new Vector4(1.0f, 0.4f, 0.4f, 1.0f), victimAddError);
 
         ImGui.Spacing();
         ImGui.TextColored(new Vector4(0.6f, 0.6f, 0.6f, 1.0f), "Check a name to show a DIAMOND instead of a circle in Sight.");

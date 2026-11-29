@@ -8,3 +8,6 @@ src/obj/
 # Local-only dev extensions — never committed. See src/Plugin.LocalDev.cs and pre-commit hook.
 src/Plugin.LocalDev.cs
 src/*.LocalDev.cs
+
+# Agent pointer file — never committed (one source of truth is CLAUDE.md, also ignored).
+AGENTS.md
